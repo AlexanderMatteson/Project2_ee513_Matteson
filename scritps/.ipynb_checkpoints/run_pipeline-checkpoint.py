@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Run the EE513 RAW ISP with classical NLM and trained SmallUNet denoisers."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+from PIL import Image
+from scipy.ndimage import convolve
+
+
+def parse_args():
+    p = argparse.ArgumentParser(
+        description="Process one RGGB DNG through classical-NLM and U-Net ISP paths."
+    )
+    p.add_argument("input", type=Path, help="Input RAW .dng file")
+    p.add_argument("--defect-map", type=Path, default=Path("defect_map.npz"))
+    p.add_argument("--lsc-gain", type=Path, default=Path("lsc_gain.npz"))
+    p.add_argument("--checkpoint",type=Path,default=Path("ISP/small_unet_best.pth"))
+    p.add_argument("--output-dir", type=Path, default=Path("outputs"))
+    p.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    p.add_argument("--tile-size", type=int, default=256,
+                   help="U-Net tile size in packed-Bayer pixels")
+    p.add_argument("--overlap", type=int, default=32,
+                   help="U-Net tile overlap in packed-Bayer pixels")
+    p.add_argument("--no-display", action="store_true", help="Save results without opening a plot")
+    return p.parse_args()
+
+
+# Same architecture as the Part B / Part C notebooks.
+class ConvBlock(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x):
+        return self.block(x)
+
+
+class SmallUNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.enc1 = ConvBlock(4, 16)
+        self.pool1 = nn.MaxPool2d(2)
+        self.enc2 = ConvBlock(16, 32)
+        self.pool2 = nn.MaxPool2d(2)
+        self.bottleneck = ConvBlock(32, 64)
+        self.up2 = nn.ConvTranspose2d(64, 32, kernel_size=2, stride=2)
+        self.dec2 = ConvBlock(64, 32)
+        self.up1 = nn.ConvTranspose2d(32, 16, kernel_size=2, stride=2)
+        self.dec1 = ConvBlock(32, 16)
+        self.output = nn.Conv2d(16, 4, kernel_size=1)
+
+    def forward(self, x):
+        e1 = self.enc1(x)
+        e2 = self.enc2(self.pool1(e1))
+        b = self.bottleneck(self.pool2(e2))
+        d2 = self.dec2(torch.cat([self.up2(b), e2], dim=1))
+        d1 = self.dec1(torch.cat([self.up1(d2), e1], dim=1))
+        return self.output(d1)
+
+
+# Part C calibration and processing parameters.
+SATURATION_LEVEL = 3567.0
+RGB_SCALE = 4095.0
+WB_GAINS = np.array([1.309, 1.0, 3.1633], dtype=np.float32)
+CAMERA_TO_XYZ = np.array([
+    [1.32354858,  0.69974474, 0.41090646],
+    [0.05335418,  2.45325158, 0.05206440],
+    [0.02680820, -1.49825369, 3.57362769],
+], dtype=np.float64)
+NLM_CONFIG = {
+    "R": {"sigma": 0.00505367641233, "h": 0.0101073528247,
+          "patch_size": 11, "search_window": 11},
+    "G": {"sigma": 0.003512, "h": 0.014048,
+          "patch_size": 7, "search_window": 7},
+    "B": {"sigma": 0.00293508844839, "h": 0.00880526534518,
+          "patch_size": 9, "search_window": 11},
+}
+
+
+def save_rgb(rgb: np.ndarray, path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rgb8 = np.round(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+    Image.fromarray(rgb8, mode="RGB").save(path)
+
+
+def pack_bayer(mosaic: np.ndarray) -> np.ndarray:
+    return np.stack([
+        mosaic[0::2, 0::2], mosaic[0::2, 1::2],
+        mosaic[1::2, 0::2], mosaic[1::2, 1::2],
+    ], axis=0).astype(np.float32, copy=False)
+
+
+def unpack_bayer(packed: np.ndarray) -> np.ndarray:
+    if packed.shape[0] != 4:
+        raise ValueError(f"Expected four packed Bayer planes; got {packed.shape}")
+    _, h, w = packed.shape
+    mosaic = np.empty((2 * h, 2 * w), dtype=np.float32)
+    mosaic[0::2, 0::2] = packed[0]
+    mosaic[0::2, 1::2] = packed[1]
+    mosaic[1::2, 0::2] = packed[2]
+    mosaic[1::2, 1::2] = packed[3]
+    return mosaic
+
+
+def unet_denoise_tiled(mosaic, model, device, tile_size=256, overlap=32):
+    h0, w0 = mosaic.shape
+    packed = pack_bayer(mosaic)
+    _, h, w = packed.shape
+    pad_h, pad_w = (-h) % 4, (-w) % 4
+    if pad_h or pad_w:
+        packed = np.pad(packed, ((0, 0), (0, pad_h), (0, pad_w)), mode="reflect")
+    _, hp, wp = packed.shape
+    output = np.empty_like(packed, dtype=np.float32)
+
+    model.eval()
+    with torch.inference_mode():
+        for y0 in range(0, hp, tile_size):
+            for x0 in range(0, wp, tile_size):
+                y1, x1 = min(y0 + tile_size, hp), min(x0 + tile_size, wp)
+                iy0, ix0 = max(0, y0 - overlap), max(0, x0 - overlap)
+                iy1, ix1 = min(hp, y1 + overlap), min(wp, x1 + overlap)
+                tile = np.ascontiguousarray(packed[:, iy0:iy1, ix0:ix1])
+                # The network has two pooling layers; pad edge tiles to a safe multiple of 4.
+                th, tw = tile.shape[-2:]
+                ph, pw = (-th) % 4, (-tw) % 4
+                if ph or pw:
+                    tile = np.pad(tile, ((0, 0), (0, ph), (0, pw)), mode="reflect")
+                pred = model(torch.from_numpy(tile).unsqueeze(0).to(device))[0].cpu().numpy()
+                cy0, cx0 = y0 - iy0, x0 - ix0
+                cy1, cx1 = cy0 + (y1 - y0), cx0 + (x1 - x0)
+                output[:, y0:y1, x0:x1] = pred[:, cy0:cy1, cx0:cx1]
+
+    return unpack_bayer(output[:, :h, :w])[:h0, :w0]
+
+
+def denoise_nlm_bayer(mosaic, black_levels, pattern, cp):
+    h, w = mosaic.shape
+    black_pattern = np.asarray(black_levels, dtype=np.float32).reshape(2, 2)
+    black_map = np.tile(black_pattern, ((h + 1) // 2, (w + 1) // 2))[:h, :w]
+    full_scale = SATURATION_LEVEL - black_map
+    if np.any(full_scale <= 0):
+        raise ValueError("Non-positive RAW full scale; check the black/saturation calibration.")
+    normalized = np.clip((mosaic.astype(np.float32) - black_map) / full_scale, 0.0, 1.0)
+    denoised = np.empty_like(normalized)
+    for dy in range(2):
+        for dx in range(2):
+            color = pattern[dy, dx]
+            params = NLM_CONFIG[color]
+            denoised[dy::2, dx::2] = cp.nlm_denoise(
+                normalized[dy::2, dx::2], **params
+            )
+    return (denoised * full_scale + black_map).astype(np.float32)
+
+
+def render_after_denoising(mosaic_denoised, dng, defect_mask, lsc_gain, source_illuminant, cp):
+    pattern = np.array(list(dng["pattern"])).reshape(2, 2)
+    black_levels = np.asarray(dng["black"], dtype=np.float32)
+    h, w = mosaic_denoised.shape
+    if defect_mask.shape != (h, w):
+        raise ValueError(f"Defect map shape {defect_mask.shape} does not match DNG {(h, w)}")
+    if lsc_gain.shape != (h, w):
+        raise ValueError(f"Lens-shading map shape {lsc_gain.shape} does not match DNG {(h, w)}")
+
+    # Keep this post-denoising sequence identical for both denoisers.
+    mosaic_defect = cp.correct_defective_pixels(mosaic_denoised, defect_mask)
+    mosaic_lsc = cp.apply_lens_shading(
+        mosaic_defect, lsc_gain, black_levels, dng["white"], keep_black_level=False
+    )
+    mosaic_wb = cp.apply_white_balance_mosaic(mosaic_lsc, WB_GAINS)
+    rgb_camera = cp.mhc_demosaic(mosaic_wb, pattern, with_correction=True)
+    rgb_srgb, _ = cp.apply_color_correction(
+        rgb_camera / RGB_SCALE, CAMERA_TO_XYZ, source_illuminant, exposure_scale=1.0
+    )
+    return np.clip(rgb_srgb, 0.0, 1.0).astype(np.float32)
+
+
+def main():
+    args = parse_args()
+    input_path = args.input.expanduser().resolve()
+    if not input_path.is_file():
+        raise FileNotFoundError(f"Input DNG not found: {input_path}")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("--device cuda was requested, but CUDA is not available.")
+
+    # Resolve project root from this script's location (scripts/run_pipeline.py).
+    project_root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(project_root))
+    import ISP.ClassicPipeline as cp
+    # ClassicPipeline.nlm_denoise references `convolve` from its module namespace.
+    cp.convolve = convolve
+
+    for p in (args.defect_map, args.lsc_gain, args.checkpoint):
+        if not p.is_absolute():
+            # Paths are interpreted relative to the project root, not the shell's cwd.
+            resolved = project_root / p
+        else:
+            resolved = p
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Required file not found: {resolved}")
+        if p == args.defect_map:
+            defect_path = resolved
+        elif p == args.lsc_gain:
+            lsc_path = resolved
+        else:
+            checkpoint_path = resolved
+
+    defect_mask = np.load(defect_path)["mask"]
+    lsc_gain = np.load(lsc_path)["gain"]
+    _, _, source_illuminant = cp.load_reference()
+
+    device = torch.device(args.device)
+    model = SmallUNet().to(device)
+    model.load_state_dict(torch.load(checkpoint_path, map_location=device, weights_only=True))
+    model.eval()
+
+    print(f"Input: {input_path}")
+    t0 = time.perf_counter()
+    dng = cp.load_dng_mosaic(str(input_path))
+    cp.check_rggb(dng["pattern"])
+    raw_mosaic = dng["mosaic"].astype(np.float32)
+    print(f"Decoded RAW: {raw_mosaic.shape}, CFA={dng['pattern']}, white={dng['white']}")
+
+    t_nlm = time.perf_counter()
+    classical_raw = denoise_nlm_bayer(raw_mosaic, dng["black"], np.array(list(dng["pattern"])).reshape(2, 2), cp)
+    classical_rgb = render_after_denoising(classical_raw, dng, defect_mask, lsc_gain, source_illuminant, cp)
+    classical_time = time.perf_counter() - t_nlm
+
+    t_unet = time.perf_counter()
+    unet_raw = unet_denoise_tiled(raw_mosaic, model, device, args.tile_size, args.overlap)
+    unet_rgb = render_after_denoising(unet_raw, dng, defect_mask, lsc_gain, source_illuminant, cp)
+    unet_time = time.perf_counter() - t_unet
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    stem = input_path.stem
+    classical_path = args.output_dir / f"{stem}_classical_nlm.png"
+    unet_path = args.output_dir / f"{stem}_unet.png"
+    comparison_path = args.output_dir / f"{stem}_comparison.png"
+    save_rgb(classical_rgb, classical_path)
+    save_rgb(unet_rgb, unet_path)
+
+    if not args.no_display:
+        import matplotlib.pyplot as plt
+        fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+        axes[0].imshow(classical_rgb)
+        axes[0].set_title("Classical ISP (NLM)")
+        axes[1].imshow(unet_rgb)
+        axes[1].set_title("Learned ISP (U-Net)")
+        for ax in axes:
+            ax.axis("off")
+        fig.suptitle(input_path.name)
+        fig.tight_layout()
+        fig.savefig(comparison_path, dpi=160, bbox_inches="tight")
+        plt.show()
+        plt.close(fig)
+    else:
+        # Still create a side-by-side comparison file in headless environments.
+        from PIL import ImageOps
+        left = Image.open(classical_path).convert("RGB")
+        right = Image.open(unet_path).convert("RGB")
+        canvas = Image.new("RGB", (left.width + right.width, max(left.height, right.height)), "black")
+        canvas.paste(left, (0, 0))
+        canvas.paste(right, (left.width, 0))
+        canvas.save(comparison_path)
+
+    print("\nSaved outputs:")
+    print(f"  Classical NLM: {classical_path}")
+    print(f"  U-Net:         {unet_path}")
+    print(f"  Comparison:    {comparison_path}")
+    print(f"\nNLM path time (denoising + downstream ISP): {classical_time:.2f} s")
+    print(f"U-Net path time (denoising + downstream ISP): {unet_time:.2f} s")
+    print(f"RAW decode + both inference/render paths: {time.perf_counter() - t0:.2f} s")
+
+
+if __name__ == "__main__":
+    main()
