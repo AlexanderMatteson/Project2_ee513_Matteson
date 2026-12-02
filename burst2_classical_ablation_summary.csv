@@ -1,0 +1,4 @@
+Pipeline modification,Mean PSNR cost (dB),Std. dev. (dB)
+No black-level subtraction,17.0254560273,0.312468342616
+Lens shading after color correction,8.68517817384,0.279886838457
+No defective-pixel correction,1.48321575713e-05,7.55545637461e-06
