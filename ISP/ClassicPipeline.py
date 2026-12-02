@@ -17,7 +17,7 @@ from scipy.ndimage import convolve
 RGGB_OFFSETS = {"R": (0, 0), "G1": (0, 1), "G2": (1, 0), "B": (1, 1)}
 PLANE_COLORS = {"R": "tab:red", "G1": "tab:green", "G2": "olive", "B": "tab:blue"}
 N_COLS, N_ROWS = 6, 4
-
+CH = {"R": 0, "G": 1, "B": 2}
 TOL = 4 * np.finfo(np.float64).eps        # a few rounding steps
 CENTER_FRAC = 0.04
 PROFILE_BAND = 20  

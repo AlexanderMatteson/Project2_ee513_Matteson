@@ -96,6 +96,46 @@ def save_rgb(rgb: np.ndarray, path: Path):
     Image.fromarray(rgb8, mode="RGB").save(path)
 
 
+def save_denoising_comparison(before, after, path, title="NLM denoising"):
+    """Save a full-frame and zoomed before/after comparison."""
+
+    h, w = before.shape[:2]
+    crop_h = min(512, h)
+    crop_w = min(512, w)
+
+    # Use the same spatial crop for both images.
+    y0 = (h - crop_h) // 2
+    x0 = (w - crop_w) // 2
+
+    before_crop = before[y0:y0 + crop_h, x0:x0 + crop_w]
+    after_crop = after[y0:y0 + crop_h, x0:x0 + crop_w]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+
+    axes[0, 0].imshow(before)
+    axes[0, 0].set_title("Before NLM")
+
+    axes[0, 1].imshow(after)
+    axes[0, 1].set_title("After NLM")
+
+    axes[1, 0].imshow(before_crop)
+    axes[1, 0].set_title("Before NLM — detail")
+
+    axes[1, 1].imshow(after_crop)
+    axes[1, 1].set_title("After NLM — detail")
+
+    for ax in axes.flat:
+        ax.axis("off")
+
+    fig.suptitle(title, fontsize=15)
+    fig.tight_layout()
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=160, bbox_inches="tight")
+
+    return fig
+
+
 def pack_bayer(mosaic: np.ndarray) -> np.ndarray:
     return np.stack([
         mosaic[0::2, 0::2], mosaic[0::2, 1::2],
