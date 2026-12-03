@@ -30,7 +30,7 @@
   "denoise_reference_residual_noise_dn": [3.258, 6.88],
   "denoise_test_iso": 125,
   "n_denoise_test_pairs": 16,
-  "denoise_psnr_noisy_db": [0.0, 0.0],
+  "denoise_psnr_noisy_db": [41.9422, 1.7708],
   "denoise_classical_method": "non-local means",
   "denoise_psnr_classical_db": [41.6695, 0.1334],
   "denoise_ssim_classical": [0.9556, 0.0017],
@@ -54,7 +54,7 @@
   "export_format": "ONNX",
   "latency_image_size_px": [4032,3024],
   "latency_learned_stage_cpu_ms": [823.10, 41.46],
-  "latency_learned_stage_gpu_ms": [0.0, 0.0],
+  "latency_learned_stage_gpu_ms": [null],
   "gpu_device": "null",
   "latency_full_pipeline_ms": [105640.1157, 4453.5794],
   "slowest_stage_name": "NLM denoising",
@@ -71,6 +71,6 @@
   "detector_mean_confidence_my_isp": [0.721, 0.169],
   "detector_mean_confidence_raw_minimal": [0.737, 0.203],
   "detector_agreement_my_isp_vs_phone": [0.045454545454545456, 0.15075567228888181],
-  "detector_agreement_raw_minimal_vs_phone": [0.0, 0.0],
+  "detector_agreement_raw_minimal_vs_phone": [No agreement],
   "detector_agreement_definition": "object class and an intersection over union (IoU) greater than 0.5"
 }
